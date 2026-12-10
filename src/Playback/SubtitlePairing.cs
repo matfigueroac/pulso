@@ -1,36 +1,47 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 
 namespace LumenPlayer;
 
-internal static class SubtitlePairing
+internal sealed class SubtitlePairing
 {
-    private const StringComparison PathComparison = StringComparison.OrdinalIgnoreCase;
+    private readonly Dictionary<string, int> _local = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _global = new(StringComparer.OrdinalIgnoreCase);
 
-    public static int FindOwner(string subtitle, IReadOnlyList<string> mediaPaths)
+    public SubtitlePairing(IReadOnlyList<string> mediaPaths)
     {
-        var subtitleStem = Path.GetFileNameWithoutExtension(subtitle);
-        var subtitleDirectory = Path.GetDirectoryName(subtitle);
-        return Enumerable.Range(0, mediaPaths.Count)
-            .Select(index =>
-            {
-                var path = mediaPaths[index];
-                var name = Path.GetFileName(path);
-                var stem = Path.GetFileNameWithoutExtension(path);
-                var sameDirectory = string.Equals(Path.GetDirectoryName(path), subtitleDirectory, PathComparison);
-                var matchLength = Matches(subtitleStem, name) ? name.Length
-                    : Matches(subtitleStem, stem) ? stem.Length : 0;
-                return (Index: index, SameDirectory: sameDirectory, MatchLength: matchLength);
-            })
-            .Where(candidate => candidate.MatchLength > 0)
-            .OrderByDescending(candidate => candidate.SameDirectory)
-            .ThenByDescending(candidate => candidate.MatchLength)
-            .Select(candidate => candidate.Index)
-            .FirstOrDefault();
+        for (int i = 0; i < mediaPaths.Count; i++)
+        {
+            var path = mediaPaths[i];
+            // Keep the first entry on ties, including repeated files in the queue.
+            _local.TryAdd(path, i);
+            _local.TryAdd(Path.ChangeExtension(path, null), i);
+            _global.TryAdd(Path.GetFileName(path), i);
+            _global.TryAdd(Path.GetFileNameWithoutExtension(path), i);
+        }
     }
 
-    private static bool Matches(string subtitleStem, string mediaName) =>
-        subtitleStem.Equals(mediaName, PathComparison) || subtitleStem.StartsWith(mediaName + ".", PathComparison);
+    public int FindOwner(string subtitle) =>
+        FindLocal(subtitle) ?? Match(_global, Path.GetFileNameWithoutExtension(subtitle)) ?? 0;
+
+    public int? FindLocal(string subtitle) => Match(_local, Path.ChangeExtension(subtitle, null));
+
+    private static int? Match(Dictionary<string, int> index, string candidate)
+    {
+        // Try the longest name first, then remove one dotted suffix at a time.
+        int start = candidate.Length - Path.GetFileName(candidate.AsSpan()).Length;
+        var lookup = index.GetAlternateLookup<ReadOnlySpan<char>>();
+        var prefix = candidate.AsSpan();
+        while (prefix.Length > start)
+        {
+            if (lookup.TryGetValue(prefix, out int owner))
+                return owner;
+            int dot = prefix.LastIndexOf('.');
+            if (dot <= start)
+                break;
+            prefix = prefix[..dot];
+        }
+        return null;
+    }
 }

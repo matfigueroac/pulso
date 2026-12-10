@@ -23,7 +23,7 @@ OutputDir=..\dist
 OutputBaseFilename={#AppName}-{#AppVersion}-Setup-x64
 SetupIconFile=..\src\Assets\Lumen.ico
 UninstallDisplayIcon={app}\{#AppExe}
-Compression=lzma2
+Compression=lzma2/fast
 SolidCompression=yes
 CloseApplications=no
 

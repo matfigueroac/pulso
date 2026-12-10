@@ -54,6 +54,7 @@ public partial class MainWindow
         PlacementMode.Bottom, alignLeft: true,
         Command("Abrir archivos…", () => OpenFiles(play: true), "Ctrl+O"),
         Command("Agregar a la cola…", () => OpenFiles(play: false), "Ctrl+Mayús+O"),
+        Command("Agregar carpeta a la cola…", AddFolder),
         Command("Detalles del archivo…", ShowMediaDetails, enabled: _current is not null),
         MenuSeparator(),
         Command("Ajustes de subtítulos…", ShowSubtitleSettings),
@@ -76,6 +77,7 @@ public partial class MainWindow
         LineHeight = 26,
         TextWrapping = TextWrapping.Wrap,
         Text = "Abrir archivos · Ctrl+O\nAgregar a la cola · Ctrl+Mayús+O\nReproducir o pausar · Espacio\n"
+            + "Buscar en la cola · Ctrl+F\nMover en la cola · Ctrl+↑ o Ctrl+↓\n"
             + "Saltar 5 segundos · ← y →\nSilenciar · M\nPantalla completa · F o Alt+Enter\nSalir o cerrar el panel · Esc\n"
             + "Cargar subtítulos · Ctrl+T\nAdelantar o atrasar subtítulos · Ctrl+← o Ctrl+→\nRestablecer sincronización · Ctrl+0\n"
             + "Mostrar u ocultar panel · Ctrl+L\nAjustar imagen · Ctrl+E\nGuardar fotograma · Ctrl+S"
@@ -166,7 +168,7 @@ public partial class MainWindow
         var picker = new OpenFileDialog
         {
             Title = "Cargar subtítulos",
-            Filter = "Subtítulos|*.srt;*.ass;*.ssa;*.vtt;*.sub;*.idx;*.smi;*.ttml;*.dfxp;*.scc;*.sup;*.usf|Todos los archivos|*.*",
+            Filter = MediaImport.SubtitleFilter,
             Multiselect = true,
             InitialDirectory = Path.GetDirectoryName(_current.Location)
         };
@@ -262,23 +264,35 @@ public partial class MainWindow
         deinterlace.Items.Add(CheckCommand("Yadif (doble frecuencia)", _deinterlace == "yadif2x", () => SetDeinterlace("yadif2x")));
 
         ShowMenu((Button)sender, PlacementMode.Top, BuildAudioMenu(), BuildSoundMenu(), BuildSpeedMenu(), BuildAspectMenu(), deinterlace,
-            CheckCommand("Aceleración por hardware (próximo archivo)", _preferHardwareDecoding, ToggleHardwareDecoding),
+            Submenu("Decodificación del próximo archivo",
+            [
+                CheckCommand("Automática (usa GPU si está disponible)", _preferHardwareDecoding, () => SetDecodingMode(true)),
+                CheckCommand("Compatible (permite filtros de color)", !_preferHardwareDecoding, () => SetDecodingMode(false))
+            ]),
             BuildFullscreenBarMenu(), MenuSeparator(),
             Command("Ajustes de imagen", ShowImagePanel, "Ctrl+E"),
             Command("Guardar fotograma como PNG…", SaveSnapshot, "Ctrl+S", _videoVisible));
     }
 
-    private void ToggleHardwareDecoding()
+    private void OnDecodingMode(object sender, RoutedEventArgs e) => SetDecodingMode(!_preferHardwareDecoding);
+
+    private void SetDecodingMode(bool hardware)
     {
-        _preferHardwareDecoding = !_preferHardwareDecoding;
-        SetStatus(_preferHardwareDecoding
-            ? "Próximo archivo: aceleración por hardware, sin ajustes de color."
-            : "Próximo archivo: modo compatible con ajustes de color.");
+        _preferHardwareDecoding = hardware;
+        UpdateDecodingControls();
+        SetStatus($"Próximo archivo: {DecodingLabel(hardware)}.", activity: "Decoding");
     }
 
-    private void UpdateVideoEffectAvailability(bool hardwareDecoding)
+    private static string DecodingLabel(bool hardware) => hardware ? "Automática (GPU)" : "Compatible";
+
+    private void UpdateDecodingControls()
     {
+        var hardwareDecoding = _requestedPlayback ? _player?.EnableHardwareDecoding == true : _preferHardwareDecoding;
         VideoEffectsSettings.IsEnabled = !hardwareDecoding;
+        DecodingStatus.Text = _requestedPlayback
+            ? $"Actual: {DecodingLabel(hardwareDecoding)}\nPróximo: {DecodingLabel(_preferHardwareDecoding)}"
+            : $"Próximo: {DecodingLabel(_preferHardwareDecoding)}";
+        DecodingModeButton.Content = _preferHardwareDecoding ? "Elegir modo compatible" : "Elegir modo automático";
         HardwareDecodingHint.Visibility = hardwareDecoding ? Visibility.Visible : Visibility.Collapsed;
         if (hardwareDecoding)
             _effectTimer.Stop();

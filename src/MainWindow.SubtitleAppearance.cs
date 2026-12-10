@@ -1,6 +1,7 @@
 using System;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace LumenPlayer;
 
@@ -34,7 +35,8 @@ public partial class MainWindow
     private bool _defaultSubtitleAppearanceDirty;
     private SubtitleAppearance _subtitleAppearance = SubtitleAppearance.Default;
     private SubtitleSettingsPanel? _subtitleSettings;
-    private long? _appearanceSaveAt;
+    private readonly DispatcherTimer _appearanceSaveTimer = new(DispatcherPriority.Background)
+        { Interval = TimeSpan.FromMilliseconds(350) };
 
     private void ShowSubtitleSettings() => ShowSidePanel(SubtitleTab);
 
@@ -72,7 +74,10 @@ public partial class MainWindow
             _defaultSubtitleAppearanceDirty = true;
         }
         else
-            _appearanceSaveAt = Environment.TickCount64 + 350;
+        {
+            _appearanceSaveTimer.Stop();
+            _appearanceSaveTimer.Start();
+        }
 
         _subtitleAppearance = appearance;
         ApplyCaptionStyle();
@@ -80,9 +85,9 @@ public partial class MainWindow
 
     private void FlushSubtitleAppearance()
     {
-        if (_appearanceSaveAt is null)
+        if (!_appearanceSaveTimer.IsEnabled)
             return;
-        _appearanceSaveAt = null;
+        _appearanceSaveTimer.Stop();
         if (_current?.SubtitleSync.Save(SubtitleAppearanceKey, _subtitleAppearance) != true)
             SetStatus("No se pudo guardar el estilo de subtítulos de este video.", error: true);
     }
@@ -102,7 +107,7 @@ public partial class MainWindow
         if (_current?.SubtitleSync.Clear(SubtitleAppearanceKey) != true)
             return "No se pudo restablecer el estilo de este video.";
 
-        _appearanceSaveAt = null;
+        _appearanceSaveTimer.Stop();
         LoadSubtitleAppearance();
         return "Este video seguirá el estilo predeterminado.";
     }

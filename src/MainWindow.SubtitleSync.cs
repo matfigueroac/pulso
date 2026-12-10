@@ -25,6 +25,13 @@ public partial class MainWindow
 
     private void PrepareSubtitleSync(QueueEntry entry)
     {
+        ResetSubtitleTracks();
+        _liveCaptionDelayMs = Math.Clamp(entry.SubtitleSync.Read<long>(LiveDelayKey),
+            -LiveCaptionTimeline.MaximumDelay, LiveCaptionTimeline.MaximumDelay);
+    }
+
+    private void ResetSubtitleTracks()
+    {
         _srtTracks.Clear();
         _subtitleFiles.Clear();
         _subtitleLoads.Clear();
@@ -32,23 +39,27 @@ public partial class MainWindow
         _startupSubtitle = null;
         _appliedSubtitleKey = null;
         _subtitleDelayMs = 0;
-        _liveCaptionDelayMs = Math.Clamp(entry.SubtitleSync.Read<long>(LiveDelayKey),
-            -LiveCaptionTimeline.MaximumDelay, LiveCaptionTimeline.MaximumDelay);
+        _liveCaptionDelayMs = 0;
     }
 
     private void PrepareStartupSubtitles(QueueEntry entry)
     {
-        var remembered = entry.SubtitleSync.Read<string>(ExternalSubtitleKey);
-        var automatic = SpeechRecognition.FindGeneratedSubtitle(entry.Location) ?? FindAdjacentSrt(entry.Location);
         var attached = entry.Subtitles.Where(File.Exists).ToArray();
         var savedFile = _pendingSubtitleMode?.StartsWith(ExternalSubtitlePrefix, StringComparison.Ordinal) == true
             ? _pendingSubtitleMode[ExternalSubtitlePrefix.Length..] : null;
-        _startupSubtitle = _pendingSubtitleMode?.StartsWith(EmbeddedSubtitlePrefix, StringComparison.Ordinal) == true
-            ? null : File.Exists(savedFile) ? savedFile : attached.LastOrDefault() ?? (File.Exists(remembered) ? remembered : automatic);
+        if (_pendingSubtitleMode?.StartsWith(EmbeddedSubtitlePrefix, StringComparison.Ordinal) != true)
+            _startupSubtitle = File.Exists(savedFile) ? savedFile : attached.LastOrDefault() ?? FindDefaultSubtitle(entry);
         if (_startupSubtitle is not null)
             _media!.AddOption(":sub-file=" + _startupSubtitle);
         foreach (var path in attached.Where(path => !string.Equals(path, _startupSubtitle, StringComparison.OrdinalIgnoreCase)))
             _subtitleLoads.Enqueue((path, false));
+    }
+
+    private static string? FindDefaultSubtitle(QueueEntry entry)
+    {
+        var remembered = entry.SubtitleSync.Read<string>(ExternalSubtitleKey);
+        return File.Exists(remembered) ? remembered
+            : SpeechRecognition.FindGeneratedSubtitle(entry.Location) ?? FindAdjacentSrt(entry.Location);
     }
 
     private void RefreshSubtitleSync()

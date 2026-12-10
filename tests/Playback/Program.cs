@@ -7,7 +7,7 @@ static void Check(bool result, string test)
 }
 
 var queue = new PlaybackQueue<string>();
-foreach (var title in new[] { "A", "B", "C" }) queue.Items.Add(title);
+queue.Append(["A", "B", "C"]);
 
 var a = queue.Begin("A");
 Check(queue.AfterEnd() == "B", "Finalizar avanza al siguiente");
@@ -38,7 +38,7 @@ Check(!queue.Remove("A").RemovedCurrent && queue.Request == b, "Quitar otro vide
 var removal = queue.Remove("B");
 Check(removal.Replacement == "C" && queue.Request is null && !queue.CanStart(b),
     "Quitar el actual propone el vecino e invalida su carga");
-queue.Items.Add("D");
+queue.Append(["D"]);
 queue.Begin("D");
 Check(queue.AfterEnd() is null, "El último termina sin repetición");
 queue.CycleRepeat();
@@ -49,8 +49,7 @@ Check(queue.Remove("D").Replacement == "C", "Quitar el último activo propone el
 queue.Begin("C");
 Check(queue.Remove("C").Replacement is null && queue.Current is null && queue.Items.Count == 0,
     "Quitar el único archivo deja la cola vacía");
-queue.Items.Add("A");
-queue.Items.Add("B");
+queue.Append(["A", "B"]);
 var pending = queue.Begin("A");
 queue.Stop();
 Check(!queue.CanStart(pending) && queue.Remove("A").Replacement is null,
@@ -65,11 +64,81 @@ var media = new[]
     Path.Combine(folderB, "Viaje.mkv"),
     Path.Combine(folderB, "Viaje.2.mp4")
 };
-Check(SubtitlePairing.FindOwner(Path.Combine(folderB, "VIAJE.es.srt"), media) == 1,
+var pairing = new SubtitlePairing(media);
+Check(pairing.FindOwner(Path.Combine(folderB, "VIAJE.es.srt")) == 1,
     "Los subtítulos con nombres iguales prefieren el video de su carpeta");
-Check(SubtitlePairing.FindOwner(Path.Combine(folderB, "Viaje.mkv.es.srt"), media) == 2,
+Check(pairing.FindOwner(Path.Combine(folderB, "Viaje.mkv.es.srt")) == 2,
     "El nombre con extensión distingue dos formatos del mismo video");
-Check(SubtitlePairing.FindOwner(Path.Combine(folderB, "Viaje.2.es.srt"), media) == 3,
+Check(pairing.FindOwner(Path.Combine(folderB, "Viaje.2.es.srt")) == 3,
     "El título más largo coincide con el episodio correcto");
-Check(SubtitlePairing.FindOwner(Path.Combine(folderB, "Diálogo.srt"), media) == 0,
+Check(pairing.FindOwner(Path.Combine(folderB, "Diálogo.srt")) == 0,
     "Un subtítulo elegido con nombre distinto conserva la asociación manual al primer archivo");
+
+Check(pairing.FindLocal(Path.Combine(folderA, "Viaje.2.es.srt")) == 0,
+    "La carpeta tiene prioridad sobre un título más largo en otra carpeta");
+Check(pairing.FindLocal(Path.Combine(folderA, "Extra.es.srt")) is null,
+    "Un subtítulo automático sin coincidencia no se asigna al primer video");
+Check(pairing.FindOwner(Path.Combine("otro", "Viaje.2.mp4.v8.en.srt")) == 3,
+    "La búsqueda global conserva los sufijos múltiples y la extensión");
+
+var ordered = new PlaybackQueue<string>();
+var changes = 0;
+((System.Collections.Specialized.INotifyCollectionChanged)ordered.Items).CollectionChanged += (_, _) => changes++;
+ordered.Append(["A", "B", "C", "D"]);
+Check(changes == 1 && ordered.Items.Count == 4, "Una carga por lote solo notifica una vez a la vista");
+var playing = ordered.Begin("B");
+playing.Started = true;
+Check(ordered.Move(3, 2) && ordered.AfterEnd() == "D" && ordered.Request == playing,
+    "Reordenar cambia el próximo archivo sin reiniciar el activo");
+Check(ordered.Move(1, 3) && ordered.Current == "B" && ordered.Request == playing && ordered.AfterEnd() is null,
+    "Mover el archivo activo al final conserva la sesión");
+Check(!ordered.Move(0, -1) && !ordered.Move(3, 4) && !ordered.Move(-1, 1) && changes == 3,
+    "Los movimientos fuera de rango no modifican la cola");
+ordered.CycleRepeat();
+Check(ordered.AfterEnd() == "A", "Repetir respeta el nuevo orden");
+
+Check(ordered.PlayNext("A") && ordered.AfterEnd() == "A" && ordered.CurrentIndex == 2 && ordered.Request == playing,
+    "Poner después un archivo anterior conserva el activo y su sesión");
+Check(!ordered.PlayNext("A") && !ordered.PlayNext("B") && !ordered.PlayNext("Z"),
+    "El siguiente, el activo y una entrada ausente no alteran la cola");
+ordered.Begin("D");
+Check(ordered.PlayNext("A") && ordered.AfterEnd() == "A", "Adelantar un archivo posterior lo deja inmediatamente después");
+ordered.Remove("D");
+Check(ordered.CurrentIndex == -1 && !ordered.PlayNext("A"), "Sin archivo activo no hay posición siguiente");
+var large = new PlaybackQueue<object>();
+large.Append(Enumerable.Range(0, 10000).Select(_ => new object()).ToArray());
+large.Begin(large.Items[0]);
+while (large.AfterEnd() is { } next) large.Begin(next);
+Check(large.CurrentIndex == 9999, "Avance secuencial de 10.000 entradas");
+
+var temp = Directory.CreateTempSubdirectory("Pulso-queue-");
+try
+{
+    string At(string name) => Path.Combine(temp.FullName, name);
+    foreach (var name in new[] { "Clip 10.MP4", "Clip 2.mkv", "Clip 2.es.srt", "Ajeno.srt", "Notas.txt", "Clip 10.MP4.en.srt" })
+        File.WriteAllText(At(name), "");
+    Directory.CreateDirectory(At("extra"));
+    File.WriteAllText(At("extra/otro.mp3"), "");
+    var folder = MediaImport.Read([temp.FullName, At("ausente")]);
+    Check(folder.Unavailable == 1 && folder.Entries.Select(e => Path.GetFileName(e.Path)).SequenceEqual(["Clip 2.mkv", "Clip 10.MP4"]),
+        "La carpeta ordena episodios, ignora documentos y subcarpetas y tolera rutas ausentes");
+    Check(folder.Entries[0].Subtitles.SequenceEqual([At("Clip 2.es.srt")]) &&
+        folder.Entries[1].Subtitles.SequenceEqual([At("Clip 10.MP4.en.srt")]) && !folder.Entries[0].ExplicitSubtitles,
+        "Solo se adjuntan subtítulos de la carpeta con nombre correspondiente");
+    var manual = MediaImport.Read([At("Clip 10.MP4"), At("Clip 2.mkv"), At("Ajeno.srt"), At("Ajeno.srt")]);
+    Check(manual.Entries[0].Path == At("Clip 10.MP4") && manual.Entries[0].ExplicitSubtitles &&
+        manual.Entries[0].Subtitles.SequenceEqual([At("Ajeno.srt")]), "La selección manual conserva el orden y evita subtítulos repetidos");
+    Check(MediaImport.Read([At("Ajeno.srt")]).StandaloneSubtitles.SequenceEqual([At("Ajeno.srt")]),
+        "Se puede adjuntar solo un subtítulo al archivo activo");
+    Check(MediaImport.Read([At("Notas.txt")]).Entries.Count == 1, "Todos los archivos sigue aceptando extensiones explícitas");
+    try
+    {
+        MediaImport.Read([temp.FullName], new CancellationToken(true));
+        throw new InvalidOperationException("No se respetó la cancelación");
+    }
+    catch (OperationCanceledException) { Check(true, "Cerrar cancela la lectura de carpetas"); }
+}
+finally
+{
+    temp.Delete(recursive: true);
+}

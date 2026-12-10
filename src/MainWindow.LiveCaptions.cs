@@ -56,7 +56,8 @@ public partial class MainWindow
         {
             if (cancelGeneration)
                 _subtitleGeneration?.Cancel();
-            _captionClock.Start();
+            if (_videoVisible && _requestedPlayback)
+                _captionClock.Start();
         }
         else
         {
@@ -71,6 +72,7 @@ public partial class MainWindow
         AutomationProperties.SetName(SubtitleButton, label);
         CcLabel.Foreground = (Brush)FindResource(enabled ? "AccentBrush" : "TextBrush");
         CcBorder.BorderBrush = (Brush)FindResource(enabled ? "AccentBrush" : "MutedBrush");
+        RefreshSubtitleSettings();
         if (announce)
             SetStatus(enabled ? "CC en vivo · reconociendo diálogo…" : "CC en vivo desactivado", activity: "SubtitleTrack");
     }

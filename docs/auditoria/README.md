@@ -1,5 +1,19 @@
 # Auditoría de Pulso para Windows
 
+## 10 de diciembre de 2026 · 0.4.33 beta
+
+| Meta | Cambio | Comprobación |
+| --- | --- | --- |
+| Avanzar sin recorrer la cola en cada pista | La cola conserva el índice activo y expone una colección de solo lectura. Las operaciones de agregar, mover y quitar mantienen ese índice. | Con 10.000 entradas, la mediana del recorrido completo pasó de 79,2 a 2,2 ms en este equipo. |
+| Encontrar el siguiente episodio sin cortar el video | El panel filtra por nombre, permite poner un resultado después del actual y vuelve al archivo en curso. La vista filtrada bloquea los desplazamientos ambiguos. | Con tres MP4 H.264, UI Automation verificó cero y una coincidencia, el cambio del episodio 1 al 10, pausa y eliminación desde el filtro. |
+| Mantener la app disponible durante el inicio | LibVLC se prepara en segundo plano. La cola admite cambios y el usuario puede cancelar el inicio pendiente. | Se canceló una apertura antes de que terminara de iniciar el motor y se volvió a pulsar Reproducir. El video comenzó al quedar listo. |
+
+La prueba de rendimiento en Release usa una cola de 10.000 objetos distintos. Parte del primero y alterna `AfterEnd()` y `Begin()` hasta el final. Se descartó una pasada de calentamiento y se tomó la mediana de cinco. Mide únicamente la navegación en memoria. La apertura de archivos, el renderizado y la decodificación quedan fuera de esa cifra. Con carga simultánea en el equipo, LibVLC tardó varios segundos en iniciar.
+
+Las 38 comprobaciones de `tests/Playback` cubren también reanudación, errores, repetición, importación de carpetas y asociación de subtítulos. Las mediciones 4K de noviembre corresponden a la versión anterior.
+
+## Auditoría anterior
+
 24 de noviembre de 2026 · Código local de la versión 0.4.31 · WPF y LibVLC
 
 El inicio comunica bien cómo abrir un archivo. Los problemas de mayor impacto aparecían después, al trabajar con varios videos, volver a una película o manejar la barra con teclado. La revisión incluyó el código, la ventana en ejecución y pruebas con archivos multimedia generados para la auditoría.
@@ -77,7 +91,7 @@ En esta comparación de ocho segundos por modo se midieron entre 58 y 60 fps y c
 
 Durante seis minutos continuos de HEVC con aceleración, el video avanzó sin interrupciones. LibVLC registró cuatro fotogramas perdidos. La memoria privada estuvo entre 494 y 524 MiB, con 495 MiB al final, y la CPU entre 0,2 % y 0,4 %. Después de 12 cambios entre AVC y HEVC, los tramos muestreados siguieron alrededor de 60 fps y sin fotogramas perdidos. Los avisos de LibVLC durante las transiciones no impidieron abrir ningún clip.
 
-La prueba de ajustes de imagen reprodujo un fotograma uniforme al cambiar la saturación con el decodificador por hardware. Pulso conserva el modo compatible como predeterminado. La opción de hardware se aplica al abrir el siguiente archivo y deshabilita los ajustes de color durante esa reproducción. El encuadre sigue disponible en ambos modos. Se verificó que el cambio mantiene el modo del archivo actual, y con capturas se confirmó color en ambos códecs con hardware y escala de grises en modo compatible.
+La prueba de ajustes de imagen reprodujo un fotograma uniforme al cambiar la saturación con el decodificador por hardware. En la versión de esa prueba, el modo compatible era el predeterminado. La opción de hardware se aplicaba al abrir el siguiente archivo y deshabilitaba los ajustes de color durante esa reproducción. El encuadre sigue disponible en ambos modos. Se verificó que el cambio mantiene el modo del archivo actual, y con capturas se confirmó color en ambos códecs con hardware y escala de grises en modo compatible.
 
 #### Película completa en 4K
 

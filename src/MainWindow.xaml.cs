@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -22,7 +23,7 @@ public partial class MainWindow : Window
     private const long FullscreenBarLeaveDelay = 420;
     private const double FullscreenBarRevealHeight = 18;
     private const double FullscreenBarSlideMilliseconds = 320;
-    private readonly DispatcherTimer _clock = new() { Interval = TimeSpan.FromMilliseconds(150) };
+    private readonly DispatcherTimer _clock = new(DispatcherPriority.Background);
     private readonly DispatcherTimer _fullscreenPointer = new() { Interval = TimeSpan.FromMilliseconds(33) };
     private bool _ready;
     private bool _fullscreen;
@@ -47,20 +48,15 @@ public partial class MainWindow : Window
         _fullscreenPointer.Tick += (_, _) => UpdateFullscreenBar();
         Transport.SizeChanged += (_, _) => PositionTransport(animate: _fullscreen && TransportSlide.HasAnimatedProperties);
         QueueList.ItemsSource = _queue.Items;
+        _searchDelay.Tick += (_, _) => ApplyQueueSearch();
         _effectTimer.Tick += OnEffectTick;
         _captionClock.Tick += (_, _) =>
         {
             RefreshLiveCaptions();
             RefreshSrtCaption();
         };
-        _clock.Tick += (_, _) =>
-        {
-            RefreshPlayback();
-            if (_appearanceSaveAt is long deadline && Environment.TickCount64 >= deadline)
-                FlushSubtitleAppearance();
-            if (_panelVisible && SubtitleTab.IsChecked == true)
-                RefreshSubtitleSettings();
-        };
+        _clock.Tick += (_, _) => RefreshPlayback();
+        _appearanceSaveTimer.Tick += (_, _) => FlushSubtitleAppearance();
         Activated += (_, _) => { if (_fullscreen) Topmost = true; };
         Deactivated += (_, _) => { if (_fullscreen) Topmost = false; };
     }
@@ -73,27 +69,45 @@ public partial class MainWindow : Window
         _autoHideFullscreenBar = preferences.AutoHideFullscreenBar;
         _videoFraming = preferences.Framing;
         _preferHardwareDecoding = preferences.HardwareDecoding;
+        UpdateDecodingControls();
         UpdateAspectLabel();
         _defaultSubtitleAppearance = preferences.SubtitleStyle?.Normalized() ?? SubtitleAppearance.Default;
         LoadSubtitleAppearance();
         UpdateVolumeIcon();
 
-        if (!InitializePlayback())
+        _initializing = true;
+        _ = StartPlaybackEngine(preferences);
+        var arguments = Environment.GetCommandLineArgs().Skip(1).ToArray();
+        if (arguments.Length > 0)
+            _ = AddPaths(arguments, play: true);
+    }
+
+    private async Task StartPlaybackEngine(PlayerPreferences preferences)
+    {
+        bool initialized = await InitializePlayback();
+        _initializing = false;
+        var pending = _pendingStart;
+        _pendingStart = null;
+        if (!initialized)
+        {
+            OpeningProgress.Visibility = Visibility.Collapsed;
+            StopButton.IsEnabled = false;
             return;
+        }
 
         SetAudioProfile(Math.Clamp(preferences.AudioPreset, 0, AudioPresets.Length - 1),
             Array.IndexOf(BoostSteps, preferences.AudioBoost) >= 0 ? preferences.AudioBoost : 0, announce: false);
         _ready = true;
-        _clock.Start();
-        var arguments = Environment.GetCommandLineArgs().Skip(1).ToArray();
-        if (arguments.Length > 0)
-            AddPaths(arguments, play: true);
+        if (pending is not null)
+            PlayItem(pending, manual: false);
     }
 
     private void OnClosed(object? sender, EventArgs e)
     {
         FlushSubtitleAppearance();
         SavePlaybackBookmark();
+        _importLifetime.Cancel();
+        _searchDelay.Stop();
         _clock.Stop();
         _effectTimer.Stop();
         _captionClock.Stop();
@@ -174,6 +188,8 @@ public partial class MainWindow : Window
     private void OnTogglePanel(object sender, RoutedEventArgs e)
     {
         _panelVisible = !_panelVisible;
+        if (_panelVisible)
+            UpdatePanelContent();
         if (!_panelVisible && SidePanel.IsKeyboardFocusWithin)
         {
             if (_fullscreen)
@@ -216,7 +232,7 @@ public partial class MainWindow : Window
 
     private void UpdateViewportLayout()
     {
-        var flush = _fullscreen || _videoVisible;
+        var flush = _fullscreen || _openingVideo || _videoVisible;
         ContentArea.Margin = flush ? new Thickness(0) : new Thickness(16, 0, 16, 0);
         Viewport.CornerRadius = new CornerRadius(flush ? 0 : 12);
         Viewport.BorderThickness = new Thickness(flush ? 0 : 1);
@@ -239,8 +255,12 @@ public partial class MainWindow : Window
             : ImageTab.IsChecked == true ? "Ajustes de imagen"
             : InfoTab.IsChecked == true ? _infoPanelTitle : "Cola de reproducción";
         SidePanel.Width = Math.Min(420, Math.Max(280, ActualWidth * 0.48));
-        if (ImageTab.IsChecked == true || QueueTab.IsChecked == true)
+        if (QueueTab.IsChecked == true)
+            SidePanel.Width = Math.Clamp(ActualWidth * 0.29, 308, 360);
+        else if (ImageTab.IsChecked == true)
             SidePanel.Width = 258;
+        if (_panelVisible && QueueTab.IsChecked == true && QueueList.SelectedItem is QueueEntry selected)
+            QueueList.ScrollIntoView(selected);
     }
 
     private void OnViewportClick(object sender, MouseButtonEventArgs e)
@@ -459,6 +479,14 @@ public partial class MainWindow : Window
             ShowFullscreenBar();
         }
         var modifiers = Keyboard.Modifiers;
+        if (key == Key.Escape && _panelVisible && QueueTab.IsChecked == true && QueueSearch.Text.Length > 0)
+        {
+            QueueSearch.Clear();
+            e.Handled = true;
+            return;
+        }
+        if (QueueSearch.IsKeyboardFocusWithin && modifiers == ModifierKeys.None && key != Key.Escape)
+            return;
         if (Keyboard.FocusedElement is TextBoxBase && key is Key.Left or Key.Right or Key.Space)
             return;
         if ((modifiers == ModifierKeys.Shift && key == Key.F10)
@@ -471,6 +499,7 @@ public partial class MainWindow : Window
             switch (key)
             {
                 case Key.O: OpenFiles(play: true); break;
+                case Key.F: FocusQueueSearch(); break;
                 case Key.T: OpenSubtitle(); break;
                 case Key.Left when CanAdjustSubtitleDelay: ChangeSubtitleDelay(-SubtitleDelayStep); break;
                 case Key.Right when CanAdjustSubtitleDelay: ChangeSubtitleDelay(SubtitleDelayStep); break;
@@ -513,7 +542,7 @@ public partial class MainWindow : Window
 
     private sealed record PlayerPreferences(int Volume, bool Muted, int AudioPreset = 0, int AudioBoost = 0,
         bool AutoHideFullscreenBar = true, SubtitleAppearance? SubtitleStyle = null, VideoFraming Framing = VideoFraming.FitWidth,
-        bool HardwareDecoding = false);
+        bool HardwareDecoding = true);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

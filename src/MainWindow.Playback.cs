@@ -1,14 +1,12 @@
 using System;
-using System.Collections.Generic;
-using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Peers;
-using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
-using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using LibVLCSharp.Shared;
@@ -19,14 +17,9 @@ namespace LumenPlayer;
 
 public partial class MainWindow
 {
-    private const string MediaFilter =
-        "Videos y audio|*.mp4;*.mkv;*.webm;*.mov;*.avi;*.m4v;*.wmv;*.mpg;*.mpeg;*.ts;*.m2ts;*.mts;*.ogv;*.3gp;*.flv;*.vob;*.mp3;*.flac;*.wav;*.m4a;*.aac;*.ogg;*.opus;*.wma;*.aiff;*.ac3|Todos los archivos|*.*";
-
-    private static readonly HashSet<string> SubtitleExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".smi", ".ttml", ".dfxp", ".scc", ".sup", ".usf"
-    };
-
+    private readonly SemaphoreSlim _importGate = new(1);
+    private readonly CancellationTokenSource _importLifetime = new();
+    private int _manualPlaybackVersion;
     private readonly PlaybackQueue<QueueEntry> _queue = new();
     private LibVLC? _engine;
     private MediaPlayer? _player;
@@ -36,31 +29,57 @@ public partial class MainWindow
     private bool _syncSeekBar;
     private bool _draggingSeek;
     private bool _videoVisible;
+    private bool _openingVideo;
     private bool _streamSettingsApplied;
     private bool _preferHardwareDecoding;
+    private long _elapsedSecond = -1;
+    private long _durationSecond = -1;
+    private long _videoStartupDeadline;
     private VLCState _lastState = VLCState.NothingSpecial;
+    private static readonly TimeSpan OpeningInterval = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan PlayingInterval = TimeSpan.FromMilliseconds(150);
+    private bool _initializing;
+    private QueueEntry? _pendingStart;
 
 
-    private bool InitializePlayback()
+    private async Task<bool> InitializePlayback()
     {
         try
         {
-            Core.Initialize();
-            _engine = new LibVLC([.. PlaybackEngineOptions(), "--equalizer-2pass"]);
-            _player = new MediaPlayer(_engine)
+            var options = PlaybackEngineOptions();
+            var (engine, player) = await Task.Run(() =>
             {
-                EnableKeyInput = false,
-                EnableMouseInput = false
-            };
+                Core.Initialize();
+                var engine = new LibVLC([.. options, "--equalizer-2pass"]);
+                try
+                {
+                    return (engine, new MediaPlayer(engine) { EnableKeyInput = false, EnableMouseInput = false });
+                }
+                catch
+                {
+                    engine.Dispose();
+                    throw;
+                }
+            });
+            if (_importLifetime.IsCancellationRequested)
+            {
+                player.Dispose();
+                engine.Dispose();
+                return false;
+            }
+            _engine = engine;
+            _player = player;
             Video.MediaPlayer = _player;
             return true;
         }
         catch (Exception ex)
         {
+            System.Diagnostics.Trace.TraceError(ex.ToString());
+            if (_importLifetime.IsCancellationRequested)
+                return false;
             DisposePlayback();
             SetPlaceholder("Motor de reproducción no disponible", "Abre Pulso desde su carpeta completa.", allowAction: false);
             SetStatus("No se pudo iniciar LibVLC.", error: true);
-            System.Diagnostics.Trace.TraceError(ex.ToString());
             return false;
         }
     }
@@ -71,7 +90,8 @@ public partial class MainWindow
         if (_current is { } entry)
             entry.PlaybackLabel = null;
         _queue.Stop();
-        UpdateVideoEffectAvailability(hardwareDecoding: false);
+        _clock.Stop();
+        _captionClock.Stop();
     }
 
     private void DetachPlaybackEvents()
@@ -87,14 +107,23 @@ public partial class MainWindow
     {
         CancelPlaybackRequest();
         ClearSrtSelection();
-        _player?.Stop();
+        ReleaseMedia();
         Video.MediaPlayer = null;
         _player?.Dispose();
-        _media?.Dispose();
         _engine?.Dispose();
         _player = null;
-        _media = null;
         _engine = null;
+    }
+
+    private void ReleaseMedia()
+    {
+        if (_media is null)
+            return;
+        _player?.Stop();
+        if (_player is not null)
+            _player.Media = null;
+        _media.Dispose();
+        _media = null;
     }
 
     private void OnAdd(object sender, RoutedEventArgs e) => OpenFiles(play: false);
@@ -109,21 +138,19 @@ public partial class MainWindow
 
     private void OpenFiles(bool play)
     {
-        if (_engine is null)
-            return;
         var picker = new OpenFileDialog
         {
             Title = play ? "Abrir archivos" : "Agregar archivos a la cola",
-            Filter = MediaFilter,
+            Filter = MediaImport.MediaFilter,
             Multiselect = true
         };
         if (picker.ShowDialog(this) == true)
-            AddPaths(picker.FileNames, play);
+            _ = AddPaths(picker.FileNames, play);
     }
 
     private void OnDragOver(object sender, DragEventArgs e)
     {
-        e.Effects = _engine is not null && e.Data.GetDataPresent(DataFormats.FileDrop)
+        e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop)
             ? DragDropEffects.Copy : DragDropEffects.None;
         e.Handled = true;
     }
@@ -131,68 +158,131 @@ public partial class MainWindow
     private void OnDrop(object sender, DragEventArgs e)
     {
         if (e.Data.GetData(DataFormats.FileDrop) is string[] paths)
-            AddPaths(paths, play: !ReferenceEquals(sender, QueuePanel));
+            _ = AddPaths(paths, play: !ReferenceEquals(sender, QueuePanel));
         e.Handled = true;
     }
 
-    private void AddPaths(IEnumerable<string> paths, bool play)
+    private void OnAddFolder(object sender, RoutedEventArgs e) => AddFolder();
+
+    private void AddFolder()
     {
-        var files = paths.Where(File.Exists).Select(Path.GetFullPath).ToArray();
-        var entries = files.Where(path => !SubtitleExtensions.Contains(Path.GetExtension(path)))
-            .Select(path => new QueueEntry(path, Path.GetFileName(path), Path.GetExtension(path).ToUpperInvariant().TrimStart('.')))
-            .ToArray();
-        var subtitles = files.Except(entries.Select(entry => entry.Location), StringComparer.OrdinalIgnoreCase).ToArray();
-
-        if (entries.Length > 0)
+        var picker = new OpenFolderDialog { Title = "Agregar carpeta a la cola" };
+        if (picker.ShowDialog(this) == true)
         {
-            foreach (var entry in entries)
-                _queue.Items.Add(entry);
-
-            var mediaPaths = entries.Select(entry => entry.Location).ToArray();
-            foreach (var subtitle in subtitles)
-            {
-                var owner = entries[SubtitlePairing.FindOwner(subtitle, mediaPaths)];
-                owner.Subtitles.Add(subtitle);
-                owner.HasExplicitSubtitles = true;
-            }
-            QueueList.SelectedItem = entries[0];
-            QueueList.ScrollIntoView(entries[0]);
-            UpdateQueue();
-            if (play)
-                PlayItem(entries[0]);
-        }
-
-        if (entries.Length == 0)
-        {
-            if (subtitles.Length > 0)
-                AttachSubtitles(subtitles);
-            else
-                SetStatus("No se encontraron archivos para abrir.", error: true);
+            ShowSidePanel(QueueTab);
+            _ = AddPaths([picker.FolderName], play: false);
         }
     }
 
-    private void PlayItem(QueueEntry entry)
+    private async Task AddPaths(string[] paths, bool play)
     {
+        var token = _importLifetime.Token;
+        // Serialize drops, but never override a playback choice made while reading a folder.
+        var version = _manualPlaybackVersion;
+        await _importGate.WaitAsync();
+        try
+        {
+            if (token.IsCancellationRequested)
+                return;
+            if (play && _ready && version == _manualPlaybackVersion && paths.Length == 1
+                && MediaImport.ReadSingleLocalFile(paths[0]) is { } file)
+            {
+                var entry = new QueueEntry(file);
+                QueueSearch.Clear();
+                _queue.Append([entry]);
+                PlayItem(entry, manual: false);
+                return;
+            }
+
+            var target = _current;
+            QueueCount.Text = "Leyendo…";
+            var (batch, entries) = await Task.Run(() =>
+            {
+                var import = MediaImport.Read(paths, token);
+                return (import, import.Entries.ConvertAll(item => new QueueEntry(item)));
+            }, token);
+            token.ThrowIfCancellationRequested();
+            if (batch.Entries.Count == 0)
+            {
+                if (batch.StandaloneSubtitles.Count == 0)
+                    SetStatus("No se encontraron archivos de audio o video accesibles.", error: true);
+                else if (ReferenceEquals(target, _current))
+                    AttachSubtitles(batch.StandaloneSubtitles);
+                else
+                    SetStatus("Cambió el archivo activo. Vuelve a cargar los subtítulos.", error: true);
+                return;
+            }
+
+            QueueSearch.Clear();
+            _queue.Append(entries);
+            if (play && version == _manualPlaybackVersion && !token.IsCancellationRequested)
+            {
+                PlayItem(entries[0], manual: false);
+            }
+            else if (!token.IsCancellationRequested)
+            {
+                QueueList.SelectedItem = entries[0];
+                QueueList.ScrollIntoView(entries[0]);
+                var added = entries.Count == 1 ? "Se agregó 1 archivo" : $"Se agregaron {entries.Count} archivos";
+                SetStatus(batch.Unavailable == 0 ? added + " a la cola."
+                    : $"{added}. Rutas no disponibles: {batch.Unavailable}.", activity: "Queue");
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceError(ex.ToString());
+            SetStatus("No se pudo completar la apertura de los archivos.", error: true);
+        }
+        finally
+        {
+            if (!token.IsCancellationRequested)
+                UpdateQueue();
+            _importGate.Release();
+        }
+    }
+
+    private void CancelPendingStart()
+    {
+        _pendingStart = null;
+        OpeningProgress.Visibility = Visibility.Collapsed;
+        StopButton.IsEnabled = false;
+        SetPlaceholder("Arrastra un archivo aquí", "Reproduce video o audio desde tu equipo.", allowAction: true);
+        SetStatus("Detenido");
+    }
+
+    private void PlayItem(QueueEntry entry, bool manual = true)
+    {
+        if (manual)
+            _manualPlaybackVersion++;
+        if (_initializing)
+        {
+            // The UI stays usable while LibVLC discovers its plug-ins. Only the last choice wins.
+            _pendingStart = entry;
+            QueueList.SelectedItem = entry;
+            SetPlaceholder("Preparando reproducción…", entry.Title, allowAction: false);
+            SetStatus("Iniciando motor de reproducción…");
+            OpeningProgress.Visibility = Visibility.Visible;
+            StopButton.IsEnabled = true;
+            return;
+        }
         if (_engine is null || _player is null)
             return;
-
         SavePlaybackBookmark();
         CancelPlaybackRequest();
         ClearSrtSelection();
         ResetLiveWindow();
         _previousSubtitleTrack = null;
-        if (_media is not null)
-        {
-            _player.Stop();
-            _player.Media = null;
-            _media.Dispose();
-            _media = null;
-        }
+        ReleaseMedia();
 
         FlushSubtitleAppearance();
         var request = _queue.Begin(entry);
-        QueueList.SelectedItem = entry;
-        QueueList.ScrollIntoView(entry);
+        if (!Filtering || QueueList.Items.Contains(entry))
+        {
+            QueueList.SelectedItem = entry;
+            if (_panelVisible && QueueTab.IsChecked == true)
+                QueueList.ScrollIntoView(entry);
+        }
         NowPlaying.Text = entry.Title;
         NowPlaying.ToolTip = entry.Location;
         Title = entry.Title + " · Pulso";
@@ -201,7 +291,7 @@ public partial class MainWindow
         PrepareSubtitleSync(entry);
         PreparePlaybackBookmark(entry);
         LoadSubtitleAppearance();
-        SetVideoVisible(false);
+        SetVideoVisible(false, opening: true);
         SetPlaceholder("Abriendo archivo…", entry.Title, allowAction: false);
         SetStatus("Cargando…");
         SyncSeek(0, 0, false);
@@ -215,37 +305,47 @@ public partial class MainWindow
 
         _media = new Media(_engine, entry.Location, FromType.FromPath);
         _player.EnableHardwareDecoding = _preferHardwareDecoding;
-        UpdateVideoEffectAvailability(_preferHardwareDecoding);
-        if (_preferHardwareDecoding)
+        if (_player.EnableHardwareDecoding)
             _player.SetAdjustInt(VideoAdjustOption.Enable, 0);
+        UpdateDecodingControls();
         ApplyBookmarkStartTime(_media);
         PrepareStartupSubtitles(entry);
 
-        // Give the embedded HWND its layout before the decoder produces the first frame.
+        // Lay out the embedded HWND at its playback size before starting the decoder.
         _player.Playing += request.OnPlaying;
         _player.EncounteredError += request.OnError;
         UpdatePlayButton();
         UpdateNavigation();
-        Video.Visibility = Visibility.Visible;
-        Dispatcher.InvokeAsync(() =>
+        Video.UpdateLayout();
+        if (_player.Hwnd == IntPtr.Zero)
+            Dispatcher.InvokeAsync(StartDecoder, DispatcherPriority.Loaded);
+        else
+            StartDecoder();
+
+        void StartDecoder()
         {
             if (!_queue.CanStart(request))
                 return;
             request.Started = true;
             if (!_player.Play(_media))
+            {
                 PlaybackFailed("LibVLC no pudo abrir este archivo.");
-        }, DispatcherPriority.Background);
+                return;
+            }
+            _videoStartupDeadline = Environment.TickCount64 + 2_000;
+            OpeningProgress.Visibility = Visibility.Visible;
+            _clock.Interval = OpeningInterval;
+            _clock.Start();
+        }
     }
 
     private void OnPlayPause(object sender, RoutedEventArgs e) => PlayPause();
 
     private void PlayPause()
     {
-        if (_player is null)
-            return;
-        if (_requestedPlayback && _player.State == VLCState.Playing)
+        if (_requestedPlayback && _player?.State == VLCState.Playing)
             _player.SetPause(true);
-        else if (_requestedPlayback && _player.State == VLCState.Paused)
+        else if (_requestedPlayback && _player?.State == VLCState.Paused)
             _player.SetPause(false);
         else if (!_requestedPlayback)
         {
@@ -257,7 +357,16 @@ public partial class MainWindow
         }
     }
 
-    private void OnStop(object sender, RoutedEventArgs e) => StopPlayback("Reproducción detenida");
+    private void OnStop(object sender, RoutedEventArgs e)
+    {
+        _manualPlaybackVersion++;
+        if (_pendingStart is not null)
+        {
+            CancelPendingStart();
+            return;
+        }
+        StopPlayback("Reproducción detenida");
+    }
 
     private void StopPlayback(string message, bool announce = true)
     {
@@ -267,7 +376,11 @@ public partial class MainWindow
         ClearSrtSelection();
         ResetLiveWindow();
         _previousSubtitleTrack = null;
-        _player?.Stop();
+        ReleaseMedia();
+        ResetSubtitleTracks();
+        OpeningProgress.Visibility = Visibility.Collapsed;
+        UpdateDecodingControls();
+        RefreshSubtitleSettings();
         SetVideoVisible(false);
         SetPlaceholder(message, _current?.Title ?? "", allowAction: _current is not null);
         SetStatus(message == "Reproducción detenida" ? "Detenido" : message, activity: announce ? "Playback" : null);
@@ -304,53 +417,60 @@ public partial class MainWindow
                 return;
             }
             if (_queue.AfterEnd() is { } next)
-                PlayItem(next);
+                PlayItem(next, manual: false);
             else
                 StopPlayback("Fin de la reproducción");
             return;
         }
-        if (state == VLCState.NothingSpecial)
+        if (state is not (VLCState.Playing or VLCState.Paused))
             return;
 
+        if (!_streamSettingsApplied)
+        {
+            _streamSettingsApplied = true;
+            ApplyVolume();
+            if (_player.Rate != _rate)
+                ApplyRate(_rate);
+        }
+
         var hasVideo = _player.VoutCount > 0;
+        if (_openingVideo)
+        {
+            if (!hasVideo && Environment.TickCount64 < _videoStartupDeadline
+                && (_player.VideoTrackCount > 0 || _player.AudioTrackCount <= 0))
+                return;
+            OpeningProgress.Visibility = Visibility.Collapsed;
+            _clock.Interval = PlayingInterval;
+        }
         if (hasVideo && !_videoVisible)
         {
             SetVideoVisible(true);
             ApplyVideoSettings();
         }
-        else if (!hasVideo && (_videoVisible || _lastState != state) && state is (VLCState.Playing or VLCState.Paused))
+        else if (!hasVideo && (_videoVisible || _lastState != state))
         {
             SetVideoVisible(false);
-            SetPlaceholder("Reproducción de audio", _current?.Title ?? "", allowAction: false);
+            SetPlaceholder(_player.VideoTrackCount > 0 ? "Audio sin imagen" : "Reproducción de audio",
+                _current?.Title ?? "", allowAction: false);
         }
 
-        if (state == VLCState.Playing && !_streamSettingsApplied)
-        {
-            _streamSettingsApplied = true;
-            ApplyVolume();
-            ApplyRate(_rate);
-        }
-        if (state is VLCState.Playing or VLCState.Paused)
-        {
-            RefreshSubtitleSync();
-            RefreshPlaybackBookmark(state);
-            UpdateSrtSelection();
-        }
+        RefreshSubtitleSync();
+        RefreshPlaybackBookmark(state);
+        UpdateSrtSelection();
         if (state != _lastState)
         {
             _lastState = state;
-            if (state is VLCState.Playing or VLCState.Paused)
-            {
-                var label = state == VLCState.Paused ? "En pausa" : "Reproduciendo";
-                if (_current is { } entry)
-                    entry.PlaybackLabel = label;
-                SetStatus(state == VLCState.Paused ? label : $"{label} · {_current?.Title}", activity: "Playback");
-            }
+            var label = state == VLCState.Paused ? "En pausa" : "Reproduciendo";
+            if (_current is { } entry)
+                entry.PlaybackLabel = label;
+            SetStatus(state == VLCState.Paused ? label : $"{label} · {_current?.Title}", activity: "Playback");
             UpdatePlayButton();
         }
 
         var duration = Math.Max(0, _player.Length);
         SyncSeek(Math.Max(0, _player.Time), duration, duration > 0 && _player.IsSeekable);
+        if (_panelVisible && SubtitleTab.IsChecked == true)
+            RefreshSubtitleSettings();
     }
 
     // VLC can briefly report Playing even when the demuxer found no playable stream.
@@ -358,12 +478,18 @@ public partial class MainWindow
         request.Played && !request.Failed && (_player?.Length > 0 || _media?.Tracks.Any(
             track => track.TrackType is TrackType.Audio or TrackType.Video) == true);
 
-    private void SetVideoVisible(bool visible)
+    private void SetVideoVisible(bool visible, bool opening = false)
     {
         _videoVisible = visible;
+        _openingVideo = opening;
         if (!visible)
+        {
+            _captionClock.Stop();
             UpdateAspectLabel();
-        Video.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        }
+        else if (_liveCaptions || _displayedSrt is not null)
+            _captionClock.Start();
+        Video.Visibility = visible || opening ? Visibility.Visible : Visibility.Collapsed;
         Placeholder.Visibility = visible ? Visibility.Collapsed : Visibility.Visible;
         UpdateTransportHost();
         UpdateViewportLayout();
@@ -419,97 +545,6 @@ public partial class MainWindow
         return true;
     }
 
-    private void OnQueueDoubleClick(object sender, MouseButtonEventArgs e)
-    {
-        if (ItemsControl.ContainerFromElement(QueueList, (DependencyObject)e.OriginalSource) is ListBoxItem { Content: QueueEntry entry })
-            PlayItem(entry);
-    }
-
-    private void OnQueueKeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.Enter && QueueList.SelectedItem is QueueEntry entry)
-            PlayItem(entry);
-        else if (e.Key == Key.Delete)
-            RemoveSelected();
-        else
-            return;
-        e.Handled = true;
-    }
-
-    private void OnQueueSelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (RemoveButton is not null)
-            RemoveButton.IsEnabled = QueueList.SelectedIndex >= 0;
-    }
-
-    private void OnRemove(object sender, RoutedEventArgs e) => RemoveSelected();
-
-    private void RemoveSelected()
-    {
-        if (QueueList.SelectedItem is not QueueEntry entry)
-            return;
-
-        if (ReferenceEquals(entry, _current))
-        {
-            SavePlaybackBookmark();
-            FlushSubtitleAppearance();
-            DetachPlaybackEvents();
-            entry.PlaybackLabel = null;
-        }
-        var removal = _queue.Remove(entry);
-        if (removal.RemovedCurrent)
-        {
-            if (removal.Replacement is { } next)
-                PlayItem(next);
-            else
-            {
-                StopPlayback("Sin reproducción");
-                LoadSubtitleAppearance();
-                Title = "Pulso";
-                NowPlaying.Text = "Sin reproducción";
-                NowPlaying.ToolTip = null;
-                SetPlaceholder("Arrastra un archivo aquí", "Reproduce video o audio desde tu equipo.", allowAction: true);
-                SetStatus("");
-            }
-        }
-        if (_queue.Items.Count > 0 && QueueList.SelectedIndex < 0)
-            QueueList.SelectedIndex = removal.Selection;
-        UpdateQueue();
-    }
-
-    private void OnRepeat(object sender, RoutedEventArgs e)
-    {
-        _queue.CycleRepeat();
-        var label = _queue.Repeat switch
-        {
-            RepeatMode.All => "Repetir toda la cola",
-            RepeatMode.Current => "Repetir archivo actual",
-            _ => "Repetición desactivada"
-        };
-        RepeatButton.Foreground = (Brush)FindResource(_queue.Repeat == RepeatMode.Off ? "MutedBrush" : "AccentBrush");
-        RepeatIcon.Text = _queue.Repeat == RepeatMode.Current ? "\uE8ED" : "\uE8EE";
-        RepeatButton.ToolTip = label;
-        AutomationProperties.SetName(RepeatButton, label);
-        UpdateQueue();
-    }
-
-    private void UpdateQueue()
-    {
-        var count = _queue.Items.Count;
-        QueueCount.Text = count == 1 ? "1 archivo" : $"{count} archivos";
-        QueueList.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        EmptyQueue.Visibility = count > 0 ? Visibility.Collapsed : Visibility.Visible;
-        UpdateNavigation();
-    }
-
-    private void UpdateNavigation()
-    {
-        var count = _queue.Items.Count;
-        var index = _current is null ? -1 : _queue.Items.IndexOf(_current);
-        PreviousButton.IsEnabled = index >= 0 && (index > 0 || _requestedPlayback || _queue.Repeat == RepeatMode.All);
-        NextButton.IsEnabled = count > 0 && (index < count - 1 || _queue.Repeat == RepeatMode.All);
-    }
-
     private void SyncSeek(long time, long duration, bool canSeek)
     {
         if (!_draggingSeek)
@@ -517,11 +552,25 @@ public partial class MainWindow
             _syncSeekBar = true;
             SeekBar.Value = duration > 0 ? Math.Clamp((double)time / duration, 0, 1) : 0;
             _syncSeekBar = false;
-            ElapsedText.Text = FormatTime(time);
+            UpdateElapsedTime(time);
         }
 
         SeekBar.IsEnabled = canSeek;
-        DurationText.Text = duration > 0 ? FormatTime(duration) : "--:--";
+        var second = duration > 0 ? duration / 1000 : -1;
+        if (second != _durationSecond)
+        {
+            _durationSecond = second;
+            DurationText.Text = second >= 0 ? FormatTime(duration) : "--:--";
+        }
+    }
+
+    private void UpdateElapsedTime(long time)
+    {
+        var second = time / 1000;
+        if (_elapsedSecond == second)
+            return;
+        _elapsedSecond = second;
+        ElapsedText.Text = FormatTime(time);
     }
 
     private void OnSeekDragStarted(object sender, DragStartedEventArgs e) => _draggingSeek = true;
@@ -539,7 +588,7 @@ public partial class MainWindow
             return;
 
         if (_draggingSeek)
-            ElapsedText.Text = FormatTime((long)(_player.Length * e.NewValue));
+            UpdateElapsedTime((long)(_player.Length * e.NewValue));
         else
             SeekToFraction(e.NewValue);
     }
@@ -572,44 +621,5 @@ public partial class MainWindow
         return time.TotalHours >= 1
             ? $"{(int)time.TotalHours}:{time.Minutes:00}:{time.Seconds:00}"
             : $"{time.Minutes:00}:{time.Seconds:00}";
-    }
-
-
-    private sealed class QueueEntry(string location, string title, string format) : INotifyPropertyChanged
-    {
-        private string? _playbackLabel;
-
-        public event PropertyChangedEventHandler? PropertyChanged;
-
-        public string Location { get; } = location;
-        public string DisplayLocation => Location;
-        public string Title { get; } = title;
-        public string Format { get; } = format;
-        public string Icon => "\uE714";
-        public List<string> Subtitles { get; } = [];
-        public SubtitleSyncStore SubtitleSync { get; } = new(location);
-        public bool HasExplicitSubtitles { get; set; }
-
-        public string AccessibleName => PlaybackLabel is { } label ? $"{label}. {Title}" : Title;
-
-        public string? PlaybackLabel
-        {
-            get => _playbackLabel;
-            set
-            {
-                if (_playbackLabel == value)
-                    return;
-                _playbackLabel = value;
-                PropertyChanged?.Invoke(this, new(nameof(PlaybackLabel)));
-                PropertyChanged?.Invoke(this, new(nameof(AccessibleName)));
-            }
-        }
-
-        public bool TakeExplicitSubtitles()
-        {
-            var explicitSubtitles = HasExplicitSubtitles;
-            HasExplicitSubtitles = false;
-            return explicitSubtitles;
-        }
     }
 }
